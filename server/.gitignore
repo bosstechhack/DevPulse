@@ -1,0 +1,8 @@
+node_modules/
+coverage/
+*.log
+
+# Environment files: keep secrets out of Git, but track the template
+.env
+.env.*
+!.env.example
