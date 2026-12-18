@@ -1,0 +1,140 @@
+evPulse Phase 4 — Authentication Pre-Implementation Review
+
+
+
+1. Existing User Model
+
+Does not exist. server/src/models/ is an empty directory. No User model, schema, or any Mongoose model is defined anywhere in the backend.
+
+Conventions to follow (inferred from existing code):
+- ESM ("type": "module" in package.json) — all files use import/`export`.
+- Single-responsibility files; src/config/db.js manages the singleton Mongoose connection.
+- No model file exists to copy a naming/style pattern from — the first model sets the precedent. Recommend src/models/User.js (PascalCase file, matches Express/Mongoose community convention).
+2. Mongoose Conventions Observed
+Aspect	Existing	Implication
+Connection	Singleton via mongoose.connect() in config/db.js, serverSelectionTimeoutMS: 10000	User model uses the default connection — no custom connection needed.
+Lifecycle	connected/`disconnected`/`reconnected`/`error` listeners with credential redaction	Model errors (e.g. duplicate key) will flow through errorHandler.js — must be distinguished.
+Driver	mongoose@^9.13.5	Modern Mongoose 9 API; schema.pre('save') hooks, select: false on password field, and instance methods all standard.
+3. Environment Validation & JWT Config
+
+server/.env.example (lines 14–16):
+# Used from Phase 4 (authentication); not yet read by the server
+JWT_SECRET=replace_with_a_long_random_secret
+JWT_EXPIRES_IN=1d
+server/src/config/env.js — JWT variables are NOT yet parsed. The envSchema (lines 11–18) validates only NODE_ENV, PORT, MONGODB_URI, MONGODB_URI_TEST, CLIENT_URL. JWT_SECRET and JWT_EXPIRES_IN are absent from the schema and from the returned env object (lines 49–56).
+
+Integration issue: parseEnv() runs at module load (env.js:59). Adding JWT_SECRET as required will break every test and local run that lacks it. It should be:
+- Required in production + development, optional-or-default in test (tests can use a fixed test secret), following the existing superRefine pattern at lines 19–36.
+- JWT_SECRET must have a minimum length (e.g. ≥ 32 chars) — .env.example says "long random secret" but the current placeholder replace_with_a_long_random_secret would pass a naive presence check while being insecure in production. Add a min-length refinement.
+Admin seed vars (lines 18–21 of .env.example): ADMIN_NAME, ADMIN_EMAIL, ADMIN_PASSWORD — also not yet parsed by env.js. Same approach: validate only when the seed script runs, not at server startup.
+
+I did not read server/.env per instructions, so I cannot confirm whether JWT values are present there.
+
+4. Dependencies for bcrypt & JWT
+
+Neither is installed. Verified in server/package.json and package-lock.json/`node_modules`:
+json"dependencies": {
+  "cors": "^2.8.6",
+  "dotenv": "^18.0.10",
+  "express": "^5.3.0",
+  "helmet": "^9.0.0",
+  "mongoose": "^9.13.5",
+  "morgan": "^1.12.1",
+  "zod": "^4.6.7"
+}
+Required additions:
+Package	Purpose	Note
+bcryptjs (recommended) or bcrypt	Password hashing	bcrypt is native (C++) — may fail on some CI/Windows setups without build tools. bcryptjs is pure JS, slower (~30%) but zero install friction — safer for this scaffold. If bcrypt is chosen, verify CI has Python/make/g++ or prebuilds.
+jsonwebtoken	JWT sign/verify	Standard. Alternatives (jose) are ESM-native; jsonwebtoken works fine with ESM via default import.
+No passport, no express-rate-limit (relevant for login throttling — see §8).
+
+5. Authentication Module Structure
+
+Does not exist. server/src/modules/ is empty. server/src/app.js wires only:
+jsapp.use('/api/v1/health', healthRoutes);
+app.use(notFound);
+app.use(errorHandler);
+Established pattern to follow: routes/health.routes.js is a self-contained Router mounted in app.js. For auth, recommend either the flat pattern (matches Phase 3):
+src/modules/auth/
+  auth.routes.js      → POST /register, POST /login, GET /me
+  auth.controller.js  → request/response handling
+  auth.service.js     → business logic (hash, compare, token issue)
+  auth.validation.js  → Zod schemas
+src/middleware/authenticate.js    → JWT verification → req.user
+src/middleware/authorize.js       → role gate (ADMIN/USER)
+src/models/User.js
+or a domain folder under src/routes/ like health. The modules/ directory was scaffolded in Phase 1 for this purpose — use it.
+
+Middleware order note: authenticate must be mounted after express.json() (it is, implicitly, since routes are mounted later in app.js) and before any protected route. Public auth routes (register, login) must not sit behind authenticate.
+
+6. Global ADMIN / USER Roles
+
+User-stated requirements: global ADMIN and USER roles; no project-level roles yet. Implementation implications:
+- role field on User schema: enum: ['USER', 'ADMIN'], default: 'USER'.
+- Registration must never accept role from the client — if auth.validation.js Zod schema includes role, any user can self-promote to ADMIN. The schema must whitelist only name, email, password.
+- The single ADMIN is provisioned by the seed script (ADMIN_* env vars in .env.example:18–21, npm run seed:admin). That script does not exist yet and will need bcrypt hashing identical to registration.
+- A requireRole('ADMIN') middleware (authorize.js) checks req.user.role after authenticate populates it. No project-membership checks — defer that to the Projects phase.
+Risk: If register service does new User({ ...req.body }) instead of explicit field extraction, clients can inject role: 'ADMIN'. Explicit construction is mandatory.
+
+7. Registration / Login API Contracts
+
+No contracts exist in code — no routes, controllers, or validation schemas. Based on Phase 3 conventions (success/`message`/`data` shape from health.routes.js, error shape from errorHandler.js), the contracts should be:
+Endpoint	Request	Success	Error
+POST /api/v1/auth/register	{ name, email, password } Zod-validated	201 { success:true, message, data:{ user:{id,name,email,role}, token } }	400 Zod field errors; 409 duplicate email
+POST /api/v1/auth/login	{ email, password }	200 same shape as register	"401 generic ""Invalid email or password."" — must not distinguish unknown-email vs bad-password (user enumeration)"
+GET /api/v1/auth/me	Authorization: Bearer <token>	200 { data:{ user } }	401 missing/invalid/expired token
+Password hashing: pre('save') hook hashing only when password is modified (this.isModified('password')), cost factor 12. password field select: false so it never leaks in responses — login must explicitly .select('+password').
+
+Duplicate email: MongoDB E11000 must be caught in the service and re-thrown as a 409 error with a safe message. Currently, errorHandler.js:50 passes err.message through for 4xx — an uncaught E11000 (no statusCode, becomes 500) would leak the raw Mongo message including the email/index details in logs and return generic 500. The service layer must map it explicitly.
+
+JWT payload: { sub: userId, role } minimalist; expiresIn from JWT_EXPIRES_IN (default 1d). Verify with jwt.verify in authenticate.js; expired/invalid → 401 with generic message, never err.message (jsonwebtoken errors include algorithm details).
+
+8. Security Requirements & Missing Test Cases
+
+Already in place (Phase 3): Helmet headers, CORS restricted to validated CLIENT_URL, 10kb JSON body limit, credential-redacting logs, generic 500s, Zod validation → 400 format.
+
+Gaps specific to auth:
+1. No rate limiting on /login — brute-force is unrestricted. Add express-rate-limit (not yet a dependency) scoped to auth routes. This was flagged in the Phase 3 audit and remains unaddressed.
+2. Timing attack on login — if the service returns early on "user not found" without a bcrypt compare, response timing reveals valid emails. Always run a dummy compare against a pre-computed hash when the user is absent.
+3. JWT_SECRET unset in test schema — any test that imports app.js will crash once the variable becomes required without a test fallback (see §3).
+4. 10kb body limit — fine for auth payloads, but ensure the limit doesn't break future file uploads (not in MVP scope).
+Missing tests (no auth tests exist — tests/ has only db, env, errors, health, redact):
+Test	Why
+Register success → 201, hashed password stored, token valid	Core happy path
+Register with role:'ADMIN' in body → stored as USER	Privilege-escalation guard
+Register duplicate email → 409	E11000 mapping
+Register invalid body (short password, bad email) → 400 field errors	Zod contract
+Login wrong password → 401 generic	No enumeration
+Login unknown email → 401 generic (same message/shape)	No enumeration
+Login correct → token verifies, sub/`role` match	Token contract
+GET /me without token → 401	authenticate gate
+GET /me with forged/expired token → 401	Signature/expiry
+GET /me with user deleted after issuance → 401	authenticate DB lookup
+requireRole('ADMIN') with USER token → 403	Authorization gate
+Env: missing JWT_SECRET in prod → throws; short secret → throws	Schema rules
+Password hash not returned in any response (select:false)	Leakage guard
+Existing test infrastructure (supertest + Jest ESM via --experimental-vm-modules) supports all of these; DB-backed auth tests will need connectDB(env.mongoUri) + cleanup in beforeAll/`afterEach` against the test database — the same isolation env.js already enforces.
+
+---
+
+Recommended Implementation Sequence (Vertical Slices)
+
+Each slice is independently testable; the test suite stays green after each.
+1. Env + deps — Add bcryptjs + jsonwebtoken to package.json; extend env.js schema with JWT_SECRET (required outside test, min-length) and JWT_EXPIRES_IN (default 1d); update env.test.js. No behaviour change.
+2. User model — src/models/User.js: name, unique lowercase email, select:false password, role enum default USER, timestamps; pre('save') bcrypt hook; comparePassword instance method. Unit-test hashing + role default.
+3. Auth validation schemas — auth.validation.js Zod schemas for register/login (whitelisted fields only). Unit-test rejection of role injection and weak passwords.
+4. Register slice — auth.service.js (registerUser: explicit field extraction, duplicate→409) + auth.controller.js + auth.routes.js (POST /register); mount in app.js; JWT issue on success. Supertest: 201, 400, 409 cases.
+5. Login slice — loginUser with dummy-compare timing guard and generic 401; POST /login. Supertest: success, wrong password, unknown email (identical responses).
+6. authenticate middleware — Bearer extraction, jwt.verify, DB user lookup → req.user; mount GET /me. Supertest: no-token, bad-token, expired, deleted-user cases.
+7. authorize middleware + rate limiting — requireRole('ADMIN'); express-rate-limit on auth routes. Supertest: USER token → 403 on an admin-only test route.
+8. Admin seed script — scripts/seed-admin.js reading ADMIN_* env vars, idempotent (skip if ADMIN exists), same hashing path as registration. Manual smoke test only (no test DB pollution).
+Project-level roles, password reset, refresh tokens, and email verification are out of scope per your instruction and the MVP boundary — the schema's role field and the payload's role claim leave room to add them later without migration pain.
+
+---
+
+Summary of Blockers Before Coding
+1. bcrypt + jsonwebtoken not installed — bcryptjs recommended to avoid native-build friction on Windows.
+2. JWT_SECRET/`JWT_EXPIRES_IN` not yet in env.js schema — adding naive "required" breaks all current tests; use the test-aware pattern.
+3. PRD.md/`SYSTEM_DESIGN.md` absent from docs/ — requirements above are from your prompt + codebase conventions; if those documents say something different (e.g. cookie-based sessions, specific password policy), reconcile before Slice 2.
+4. server/.env previously contained real Atlas credentials (Phase 3 finding) — confirm rotation happened before adding JWT_SECRET to the same file.
+63 of 50 free-model requests used today on this OpenRouter account. A turn with tools uses several. Buying $10 of OpenRouter credits raises the limit to 1,000 a day.

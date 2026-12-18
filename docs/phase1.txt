@@ -1,0 +1,139 @@
+evPulse Phase 3 Backend Foundation — Repository Audit
+Summary
+The backend foundation exists as actual code (not just empty placeholders), with Express 5, Mongoose, Zod validation, Jest + Supertest, and a clean app.js/server.js separation. However, a critical security issue was found: a .env file on disk contains real MongoDB Atlas credentials. Several structural gaps remain before Phase 3 can be considered complete.
+
+---
+
+Verified Findings by Severity
+🔴 Critical
+1. Real MongoDB Atlas credentials exist in .env on disk
+
+server/.env contains a live connection string with username  and a password. I am not displaying the credentials per your instruction, but the file is present and readable on the local filesystem. The .gitignore excludes .env from Git (good), but the file exists with real production-style credentials. This is a secrets-management violation that must be addressed before any further development or sharing of the workspace.
+
+🟠 High
+2. MONGODB_URI and MONGODB_URI_TEST are identical in .env
+
+Both environment variables point to the same MongoDB Atlas cluster string with no database name differentiation:
+
+MONGODB_URI=
+MONGODB_URI_TEST=
+The validation schema in server/src/config/env.js (lines 29–35) explicitly rejects this:
+
+jsif (values.MONGODB_URI && values.MONGODB_URI === values.MONGODB_URI_TEST) {
+  ctx.addIssue({ path: ['MONGODB_URI_TEST'], message: 'must point to a different database than MONGODB_URI' });
+}
+Since parseEnv() runs at module load time (env.js line 59: export const env = parseEnv(process.env)), importing config/env.js will throw and crash the server before it starts in development mode. dotenv.config() loads .env into process.env, then parseEnv() validates and throws on the identical-URIs issue.
+
+Assumption: I have not executed the server, so this is inferred from reading the validation logic and .env values, not observed at runtime.
+
+🟡 Medium
+3. No MongoDB reconnection or resilience after initial connect
+
+server/src/config/db.js:
+
+jsexport async function connectDB(uri) {
+  await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000 });
+  return mongoose.connection;
+}
+A single connection attempt; failure exits the process (server.js line 8–10).
+No reconnection logic if the DB goes down after startup.
+No mongoose.connection error event listeners for dropped connections.
+serverSelectionTimeoutMS: 10000 is reasonable but the process will crash if the initial connection fails.
+4. .env is present but excluded from version control via .gitignore
+
+This is partially good (secrets not committed), but the real credentials on disk mean any developer with filesystem access can read them. There is no indication of a secrets manager or CI/CD injection strategy.
+
+🟢 Low
+5. Foundation modules are present but empty directories exist
+
+server/src/models/, server/src/modules/, server/src/utils/ directories exist but contain no files. No User, Project, Issue, Comment models exist yet. No auth, projects, issues, comments, dashboard modules exist yet. This is expected for a Phase 3 foundation but means the modular monolith is not yet implemented beyond the HTTP shell.
+
+6. No rate limiting or request body size limits
+
+app.js uses express.json() with no limit option and no rate-limiting middleware. Helmet and CORS are configured (good), but large payloads or brute-force attempts are not mitigated.
+
+7. Typo in frontend (observed in git diff)
+
+client/src/pages/IsuueDetails.jsx was deleted and IssueDetails.jsx is untracked — a filename typo exists in the frontend scaffold, unrelated to the backend audit but worth noting.
+
+---
+Architecture Evaluation
+1. Modular Express 5 Architecture — ✅ Well Started
+express 5.3.0 declared in package.json (verified).
+type: "module" (ESM) used consistently.
+app.js exports an Express app instance; server.js imports it and starts the listener.
+2. Separation of app.js and server.js — ✅ Correct
+app.js (server/src/app.js): middleware stack, routing, error handlers — pure Express app, exported for testing.
+server.js (server/src/server.js): DB connection, HTTP listen, graceful shutdown (SIGINT/SIGTERM) with server.close() + disconnectDB().
+This separation allows supertest to import app without starting a real server (verified in test files).
+3. MongoDB Connection Lifecycle — ⚠️ Partial
+Connection established before HTTP server starts (correct ordering).
+Graceful shutdown on signals closes server then disconnects DB (good).
+Missing: reconnection on disconnect, connection error event handling, health-check integration with actual DB ping (health endpoint reads mongoose.connection.readyState but doesn't verify a live query).
+4. Environment Validation — ✅ Strong Schema, ⚠️ Values Problem
+server/src/config/env.js uses Zod with superRefine for cross-field validation (different DBs for test vs. dev).
+NODE_ENV enum, PORT coercion/range, MONGODB_URI regex, CLIENT_URL URL validation — all solid.
+But: .env values violate the schema's own rule (identical URIs), which would throw at startup.
+5. Error Handling — ✅ Strong
+server/src/middleware/errorHandler.js:
+
+ZodError → 400 with per-field details.
+entity.parse.failed (malformed JSON) → 400.
+Uses err.statusCode/err.status for client errors (4xx–5xx).
+500 errors return generic "Internal server error." with no stack trace or internal details.
+Checks res.headersSent before responding (Express 5 compatible).
+Tests verify no leakage of secrets/stacks (errors.test.js lines 45–51).
+6. Health Endpoint — ✅ Correct
+server/src/routes/health.routes.js:
+
+GET /api/v1/health returns 200 with { success, message, data: { status, database, uptimeSeconds, timestamp } }.
+database reflects mongoose.connection.readyState.
+Security headers verified via Helmet (x-content-type-options: nosniff, no x-powered-by).
+7. Test Coverage — ✅ Good for Foundation, ⚠️ Gaps
+Three test files exist (server/tests/):
+
+env.test.js — validates env parsing, defaults, required fields, identical-DB rejection.
+errors.test.js — 404 format, malformed JSON, async failure → generic 500 without secret leakage, status code passthrough, Zod field formatting.
+health.test.js — 200 response shape, content-type, Helmet headers.
+Missing tests:
+
+DB connection success/failure (config/db.js).
+Graceful shutdown behavior (server.js).
+notFound middleware directly (partially covered via supertest in errors.test.js).
+Module route tests — no modules exist yet to test.
+Integration tests (API + DB).
+Request size / rate limiting behavior.
+8. Security Concerns — ⚠️ Real Credentials + Missing Protections
+Critical: .env contains real MongoDB Atlas credentials on disk.
+High: No rate limiting, no request body size cap.
+Good: Helmet configured, CORS origin restricted to env.clientUrl (validated URL), no x-powered-by, error details not leaked.
+JWT secret (JWT_SECRET) is listed in .env.example but not yet read by the server (Phase 4), so no auth issues yet.
+---
+
+Missing Tests (Specific)
+Area	File	Status
+Env validation	tests/env.test.js	✅ Present
+Error middleware	tests/errors.test.js	✅ Present
+Health endpoint	tests/health.test.js	✅ Present
+DB connect/disconnect	—	❌ Missing
+Server startup/shutdown	—	❌ Missing
+Module routes	—	❌ Missing (no modules yet)
+Integration/API + DB	—	❌ Missing
+Rate limiting / body size	—	❌ Missing
+---
+
+Recommended Improvements
+Immediately rotate the MongoDB credentials exposed in server/.env, then replace with placeholder values matching .env.example. Never commit real credentials.
+Fix MONGODB_URI_TEST in .env to point to a different database (or cluster) than MONGODB_URI, or the server will fail to start.
+Add MongoDB reconnection logic (mongoose.connection.on('disconnected', ...), reconnectTries, reconnectInterval) and connection error handlers.
+Add rate limiting (e.g., express-rate-limit) and request body size limits (express.json({ limit: '10kb' })).
+Add tests for config/db.js connection behavior and server.js startup/shutdown.
+Implement models and modules (User, Project, Issue, Comment; auth, projects, issues, comments, dashboard) as Phase 3 progresses.
+---
+
+Is Phase 3 Ready to Proceed?
+Not yet. The foundation scaffolding (Express app, env validation, error handling, health endpoint, test setup) is well-designed, but two blockers must be resolved first:
+
+Security: Rotate and remove the real credentials from server/.env.
+Startup-blocking config bug: MONGODB_URI and MONGODB_URI_TEST are identical, which will cause parseEnv() to throw and prevent the server from starting.
+Once those are fixed, the structural foundation is solid and ready for model/module implementatio

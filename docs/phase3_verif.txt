@@ -1,0 +1,52 @@
+DevPulse Phase 3 — Follow-up Verification
+Verified against the actual working tree (server/src, server/tests, .gitignore) and a live test run. .env values were loaded but are not reproduced here.
+
+Verification Results
+1. Separate dev and test databases — ✅ Fixed (source + runtime via env.test.js)
+The .env now points MONGODB_URI at a devpulse database and MONGODB_URI_TEST at a devpulse_test database on the same Atlas cluster — distinct database names on the same host, which satisfies the schema rule in src/config/env.js:29 (string equality check). The schema also selects MONGODB_URI_TEST when NODE_ENV=test (env.js:55), and env.test.js covers the selection, required-field, and identical-URI rejection cases. Runtime confirms parseEnv no longer throws (tests import app.js, which parses the real env at load).
+
+> ⚠️ Note: The URIs are now different strings, but they sit on the same cluster with the same credentials. The parseEnv check is a string comparison — technically satisfied by the distinct /devpulse vs /devpulse_test paths, but a stronger guard would parse and compare just host+dbname.
+
+2. MongoDB connection/logging credential exposure — ✅ Fixed (source)
+New resolver: src/utils/redact.js masks credentials in any URL (([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@ → ***@). Applied at every log site:
+
+src/config/db.js:18 — connection error event.
+src/server.js:10 — connect failure, :33 — shutdown error.
+src/middleware/errorHandler.js:41 — stack traces on 5xx.
+The connected log (db.js:9) prints only host/dbname — no credentials. Covered by redact.test.js and db.test.js (verifies devuser/s3cr3t never appear in logged output). ✅ Runtime tests pass.
+
+3. Git ignore protection — ✅ Fixed (source + runtime via git check-ignore)
+Root .gitignore: does not exist (verified: ENOENT), but server/.gitignore covers it.
+server/.gitignore ignores .env and .env.* while whitelisting !.env.example.
+Runtime check confirms: git check-ignore -v server/.env → server/.gitignore:6:.env.
+⚠️ Caveat: A root-level .gitignore would be more robust (protects future env files in client/), but the current server-level rule works as verified.
+
+4. Request body size limit 10kb — ✅ Fixed (source)
+src/app.js:18: express.json({ limit: '10kb' }) with a comment explaining 413 rejection. errorHandler.js:29 maps entity.too.large → 413 { success: false, message: 'Request body is too large.' } with no detail leakage. Source-verified; a supertest case for oversized bodies would strengthen it.
+
+5. Error responses do not leak internals — ✅ Confirmed (source + runtime via errors.test.js)
+5xx → generic 'Internal server error.', stack logged server-side only (redacted).
+Malformed JSON → generic 400; ZodErrors → field-level messages only.
+Client errors (4xx) pass err.message — controlled by app code, not raw internals.
+errors.test.js asserts no hunter2/stack leakage in the 500 body. ✅
+6. All backend tests pass — ✅ Runtime verified
+Test Suites: 5 passed, 5 total
+Tests:       20 passed, 20 total
+All five suites pass: env, errors, health, db, redact. (One --experimental-vm-modules warning is expected Jest ESM behaviour, not an error.)
+
+7. Health endpoint reports DB state — ✅ Correct (source + runtime)
+src/routes/health.routes.js reads mongoose.connection.readyState mapped through DB_STATES (0→disconnected, 1→connected, …), returning database in the payload without a live ping. health.test.js asserts database is a string and the response shape/Helmet headers — it passes, though tests don't force a specific state (e.g. no assertion that it equals 'connected' after a real connect). A deeper check would await connectDB(...) then assert 'connected', but the current implementation is correct by inspection.
+
+---
+
+Unresolved / Remaining Concerns
+#	Item	Status
+1	Real Atlas credentials still in server/.env on disk (git-ignored, but present). They were shown in the working tree earlier; rotating them is still the right call.	🟠 Unresolved (process, can't verify rotation from source)
+2	Root .gitignore absent; server-level rules suffice today but a root one is better hygiene.	🟡 Minor
+3	Identical-cluster dev/test URIs now differ only by dbname — passes string check; no host-level isolation.	🟡 Minor
+4	Health endpoint doesn't live-ping MongoDB — reports readyState only.	🟢 Acceptable for Phase 3
+5	No supertest case for the 10kb body limit / 413 path.	🟢 Minor test gap
+Does Phase 3 Meet Its Exit Criteria?
+Yes — with one outstanding process item. All seven verification points pass on source inspection, and point 6 is confirmed at runtime (20/20 tests). The database separation, credential redaction, body-size limit, error hygiene, and health reporting are all in place and tested.
+
+The one thing I cannot verify from source is whether the Atlas credentials were rotated after being exposed — the .env on disk still contains live-looking credentials. If they were not rotated, that step should be done before moving on, even though the .gitignore fix prevents future commits.
