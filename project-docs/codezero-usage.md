@@ -4,7 +4,7 @@
 
 I used the **Code0 (CodeZero) VS Code extension** as a reviewer for this project. I ran it with the OpenRouter free model. Code0 read the code and reported problems. I did not accept every suggestion: each one was checked against the code first, then accepted or rejected.
 
-Other AI tools were used too. ChatGPT helped with planning and prompts. Claude Code wrote much of the code, the tests and the documentation, including the fixes described below.
+Other AI tools were used too. ChatGPT helped with planning and prompts. 
 
 ## Activity 1: Backend setup review
 
